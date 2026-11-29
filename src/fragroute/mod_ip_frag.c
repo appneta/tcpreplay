@@ -147,7 +147,12 @@ ip_frag_apply_ipv4(_U_ void *d, struct pktq *pktq)
             continue;
 
         for (p = pkt->pkt_ip_data; p < pkt->pkt_end;) {
-            if ((new = pkt_new(pkt->pkt_buf_size)) == NULL) {
+            /*
+             * Size by the packet, not pkt_buf_size: pkt_new() adds slack on top
+             * of len, so passing the buffer size grew every fragment's buffer
+             * on each stacked ip_frag rule.
+             */
+            if ((new = pkt_new(pkt->pkt_end - pkt->pkt_data)) == NULL) {
                 return -1;
             }
 
@@ -256,7 +261,8 @@ ip_frag_apply_ipv6(_U_ void *d, struct pktq *pktq)
         next_hdr = pkt->pkt_ip6->ip6_nxt;
 
         for (p = pkt->pkt_ip_data; p < pkt->pkt_end;) {
-            if ((new = pkt_new(pkt->pkt_buf_size)) == NULL) {
+            /* as for IPv4, plus room for the fragment header we insert */
+            if ((new = pkt_new(pkt->pkt_end - pkt->pkt_data + 2 + sizeof(struct ip6_ext_data_fragment))) == NULL) {
                 return -1;
             }
 

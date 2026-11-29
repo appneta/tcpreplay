@@ -37,6 +37,11 @@
  *                           MAXPACKET buffer, which getfragment() memcpy'd
  *                           into without a bound (heap-buffer-overflow).
  *
+ *   ip_frag / tcp_seg       new fragments were sized from the source's
+ *                           pkt_buf_size, to which pkt_new() adds slack, so
+ *                           every stacked rule grew each buffer and a long
+ *                           rules file ran fuzz_fragroute out of time/memory.
+ *
  * Run under --enable-asan (as CI's asan job does) to exercise the overflow
  * checks; the assertions below check the returned lengths either way.
  */
@@ -56,6 +61,8 @@ main(void)
 #else
 
 #include "fragroute/fragroute.h"
+#include "fragroute/mod.h"
+#include "fragroute/pkt.h"
 
 #include <pcap.h>
 #include <unistd.h>
@@ -73,6 +80,27 @@ static const uint8_t ip4_len0[] = {
         0x04, 0xd2, 0x16, 0x2e, 0x00, 0x12, 0x00, 0x00,
         /* payload */
         0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41};
+
+/* fuzz_fragroute's template: Ethernet + IPv4 + UDP, 26 bytes of IP payload */
+static const uint8_t ip4_udp[] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00,
+        0x45, 0x00, 0x00, 0x2e, 0x00, 0x01, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00,
+        0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+        0x04, 0xd2, 0x16, 0x2e, 0x00, 0x1a, 0x00, 0x00,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41};
+
+/* Ethernet + IPv4 + TCP (ACK), 24 bytes of TCP payload */
+static const uint8_t ip4_tcp[] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00,
+        /* IPv4: ip_len 64, TCP */
+        0x45, 0x00, 0x00, 0x40, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00,
+        0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+        /* TCP: th_off 5, ACK */
+        0x04, 0xd2, 0x16, 0x2e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x50, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41};
 
 /* Ethernet + IPv4 header with ihl 8 (32 bytes, NOP options) but ip_len 20, UDP,
  * plus a short payload: ip_len is smaller than the header it sits in. */
@@ -205,13 +233,61 @@ run_rules_on_packet(const char *rules, const uint8_t *pkt, size_t pktlen)
     return ok;
 }
 
+extern struct mod mod_ip_frag;
+extern struct mod mod_tcp_seg;
+
+/*
+ * Apply module m rounds times to a queue holding frame. Returns 1 if every
+ * resulting packet's buffer is no larger than the source packet's, 0 if one
+ * grew (or on error).
+ */
+static int
+bufs_do_not_grow(struct mod *m, const char *size, const uint8_t *frame, size_t len, int rounds)
+{
+    char *argv[] = {m->name, (char *)size, NULL};
+    struct pktq q;
+    struct pkt *pkt;
+    size_t limit;
+    void *data;
+    int i, ok = 1, n = 0;
+
+    if ((data = m->open(2, argv)) == NULL)
+        return 0;
+
+    TAILQ_INIT(&q);
+    if ((pkt = pkt_new(len)) == NULL) {
+        m->close(data);
+        return 0;
+    }
+    memcpy(pkt->pkt_data, frame, len);
+    pkt->pkt_end = pkt->pkt_data + len;
+    pkt_decorate(pkt);
+    limit = pkt->pkt_buf_size;
+    TAILQ_INSERT_TAIL(&q, pkt, pkt_next);
+
+    for (i = 0; i < rounds; i++)
+        m->apply(data, &q);
+
+    while ((pkt = TAILQ_FIRST(&q)) != NULL) {
+        if (pkt->pkt_buf_size > limit) {
+            tap_diag("pkt_buf_size %zu > source %zu", pkt->pkt_buf_size, limit);
+            ok = 0;
+        }
+        n++;
+        TAILQ_REMOVE(&q, pkt, pkt_next);
+        pkt_free(pkt);
+    }
+    m->close(data);
+    return ok && n > 1; /* n > 1: it actually fragmented */
+}
+
 int
 main(void)
 {
-    uint8_t *big;
+    uint8_t *big, *small6;
     size_t biglen = MAX_SNAPLEN; /* 256K; ip6_opt grows it past MAXPACKET */
 
-    tap_plan(4);
+    tap_plan(7);
 
     /* Finding 1: ip_opt lsrr on an ip_len==0 packet */
     tap_ok(run_rules_on_packet("ip_opt lsrr 4 10.0.0.9\n", ip4_len0, sizeof(ip4_len0)),
@@ -234,6 +310,20 @@ main(void)
     } else {
         tap_ok(0, "allocate %zu-byte IPv6 frame", biglen);
     }
+
+    /* stacked ip_frag / tcp_seg rules must not grow each fragment's buffer */
+    pkt_init(128);
+    tap_ok(bufs_do_not_grow(&mod_ip_frag, "8", ip4_udp, sizeof(ip4_udp), 50),
+           "stacked IPv4 ip_frag keeps fragment buffers at the source size");
+    if ((small6 = make_ip6_frame(100)) != NULL) {
+        tap_ok(bufs_do_not_grow(&mod_ip_frag, "8", small6, 100, 50),
+               "stacked IPv6 ip_frag keeps fragment buffers at the source size");
+        free(small6);
+    } else {
+        tap_ok(0, "allocate 100-byte IPv6 frame");
+    }
+    tap_ok(bufs_do_not_grow(&mod_tcp_seg, "8", ip4_tcp, sizeof(ip4_tcp), 1),
+           "tcp_seg keeps segment buffers at the source size");
 
     return tap_done();
 }
