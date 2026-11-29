@@ -120,7 +120,8 @@ tcp_seg_apply(_U_ void *d, struct pktq *pktq)
         for (p = pkt->pkt_tcp_data; p < pkt->pkt_end; p += len) {
             u_char *p1, *p2;
 
-            if ((new = pkt_new(pkt->pkt_buf_size)) == NULL) {
+            /* size by the packet, not pkt_buf_size, or stacked rules grow the buffer */
+            if ((new = pkt_new(pkt->pkt_end - pkt->pkt_data)) == NULL) {
                 return -1;
             }
 
