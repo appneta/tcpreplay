@@ -175,6 +175,8 @@ struct xsk_socket_info {
     struct xsk_app_stats app_stats;
     struct xsk_driver_stats drv_stats;
     u_int32_t outstanding_tx;
+    long link_down_usec;
+    bool link_was_down;
 };
 #endif /* HAVE_LIBXDP */
 
@@ -380,6 +382,8 @@ complete_tx_only(sendpacket_t *sp)
     return (int)rcvd;
 }
 
+bool sendpacket_link_down(sendpacket_t *);
+
 /*
  * How long to keep waiting on an AF_XDP TX ring that isn't completing anything
  * before calling it dead.  A driver that binds an AF_XDP socket but never
@@ -388,6 +392,7 @@ complete_tx_only(sendpacket_t *sp)
  * an abort check (#1080).
  */
 #define XSK_TX_STALL_TIMEOUT_SEC 2
+#define XSK_LINK_DOWN_STALL_TIMEOUT_SEC 15
 #define XSK_USEC_PER_SEC 1000000L
 
 /**
@@ -417,8 +422,19 @@ xsk_wait_for_tx_progress(sendpacket_t *sp, struct timeval *since)
     }
 
     gettimeofday(&now, NULL);
-    if ((now.tv_sec - since->tv_sec) * XSK_USEC_PER_SEC + (now.tv_usec - since->tv_usec) >=
-        XSK_TX_STALL_TIMEOUT_SEC * XSK_USEC_PER_SEC) {
+    long stalled_usec = (now.tv_sec - since->tv_sec) * XSK_USEC_PER_SEC + (now.tv_usec - since->tv_usec);
+    if (stalled_usec >= XSK_TX_STALL_TIMEOUT_SEC * XSK_USEC_PER_SEC) {
+        bool down = sendpacket_link_down(sp);
+        bool was_down = sp->xsk_info->link_was_down;
+
+        sp->xsk_info->link_was_down = down;
+        if ((down || was_down) &&
+            sp->xsk_info->link_down_usec + stalled_usec < XSK_LINK_DOWN_STALL_TIMEOUT_SEC * XSK_USEC_PER_SEC) {
+            sp->xsk_info->link_down_usec += stalled_usec;
+            *since = now;
+            return 0;
+        }
+
         sendpacket_seterr(sp,
                           "AF_XDP TX ring on %s stalled for %d seconds with %u packets outstanding - the "
                           "driver accepted the socket but is not transmitting. Replay without --xdp.",
