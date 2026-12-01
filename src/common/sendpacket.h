@@ -358,7 +358,7 @@ kick_tx(sendpacket_t *sp)
  * completions collected, or -1 if the socket has failed.
  */
 static inline int
-complete_tx_only(sendpacket_t *sp, bool force_kick)
+complete_tx_only(sendpacket_t *sp)
 {
     u_int32_t completion_idx = 0;
     unsigned int rcvd = 0;
@@ -367,10 +367,9 @@ complete_tx_only(sendpacket_t *sp, bool force_kick)
         return 0;
     }
 
-    if (xsk_ring_prod__needs_wakeup(&(sp->xsk_info->tx)) &&
-        (force_kick || sp->xsk_info->unkicked >= XSK_KICK_INTERVAL)) {
+    sp->xsk_info->unkicked = 0;
+    if (xsk_ring_prod__needs_wakeup(&(sp->xsk_info->tx))) {
         sp->xsk_info->app_stats.tx_wakeup_sendtos++;
-        sp->xsk_info->unkicked = 0;
         if (kick_tx(sp) < 0) {
             return -1;
         }
@@ -410,7 +409,7 @@ static inline int
 xsk_wait_for_tx_progress(sendpacket_t *sp, struct timeval *since)
 {
     struct timeval now;
-    int rcvd = complete_tx_only(sp, true);
+    int rcvd = complete_tx_only(sp);
 
     if (rcvd < 0) {
         return -1;

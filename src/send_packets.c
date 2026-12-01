@@ -601,8 +601,12 @@ send_packets(tcpreplay_t *ctx, pcap_t *pcap, int idx)
             /* Reserve frames for the batch - bounded, so a driver that binds an
              * AF_XDP socket but never transmits fails with a diagnosis instead
              * of wedging the replay in an unkillable spin (#1080) */
-            gettimeofday(&last_progress, NULL);
+            bool waiting = false;
             while (xsk_ring_prod__reserve(&(sp->xsk_info->tx), sp->batch_size, &sp->tx_idx) < sp->batch_size) {
+                if (!waiting) {
+                    gettimeofday(&last_progress, NULL);
+                    waiting = true;
+                }
                 if (xsk_wait_for_tx_progress(sp, &last_progress) < 0) {
                     warnx("Unable to send packet: %s", sendpacket_geterr(sp));
                     ctx->abort = true;

@@ -611,8 +611,8 @@ TRY_SEND_AGAIN:
         sp->xsk_info->unkicked += sp->pckt_count;
         sp->sent += sp->pckt_count;
 
-        /* Reap whatever the kernel has finished, without blocking. */
-        if (complete_tx_only(sp, false) < 0) {
+        /* Wake the driver and reap completions once per XSK_KICK_INTERVAL packets. */
+        if (sp->xsk_info->unkicked >= XSK_KICK_INTERVAL && complete_tx_only(sp) < 0) {
             sp->sent -= sp->pckt_count;
             sp->failed += sp->pckt_count;
             return -1;
@@ -624,12 +624,14 @@ TRY_SEND_AGAIN:
          * transmits one batch while we prepare the next, instead of the send
          * path stalling on a full completion round-trip every time (#1084).
          */
-        gettimeofday(&last_progress, NULL);
-        while (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
-            if (xsk_wait_for_tx_progress(sp, &last_progress) < 0) {
-                sp->sent -= sp->pckt_count;
-                sp->failed += sp->pckt_count;
-                return -1;
+        if (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
+            gettimeofday(&last_progress, NULL);
+            while (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
+                if (xsk_wait_for_tx_progress(sp, &last_progress) < 0) {
+                    sp->sent -= sp->pckt_count;
+                    sp->failed += sp->pckt_count;
+                    return -1;
+                }
             }
         }
     }
@@ -1064,7 +1066,7 @@ sendpacket_flush(sendpacket_t *sp)
 
 #ifdef HAVE_LIBXDP
     if (sp->handle_type == SP_TYPE_LIBXDP && sp->xsk_info->unkicked > 0) {
-        (void)complete_tx_only(sp, true);
+        (void)complete_tx_only(sp);
     }
 #endif
 }
