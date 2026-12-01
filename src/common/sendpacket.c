@@ -2071,6 +2071,28 @@ xsk_configure_socket(struct xsk_umem_info *umem, struct xsk_socket_config *cfg, 
     return xsk;
 }
 
+#if defined linux && defined SIOCGIFFLAGS && defined IFF_RUNNING
+#define XSK_LINK_UP_TIMEOUT_MSEC 10000
+#define XSK_LINK_POLL_USEC 100000
+
+/*
+ * Some drivers (ixgbe) reset the link when an XDP program is attached, and
+ * renegotiation takes longer than XSK_TX_STALL_TIMEOUT_SEC.
+ */
+static void
+sendpacket_wait_for_link(const char *device)
+{
+    unsigned int waited_msec;
+
+    for (waited_msec = 0; waited_msec < XSK_LINK_UP_TIMEOUT_MSEC; waited_msec += XSK_LINK_POLL_USEC / 1000) {
+        if (sendpacket_is_running(device) != 0) {
+            return;
+        }
+        usleep(XSK_LINK_POLL_USEC);
+    }
+}
+#endif /* linux && SIOCGIFFLAGS && IFF_RUNNING */
+
 static sendpacket_t *
 sendpacket_open_xsk(const char *device, char *errbuf, void *arg)
 {
@@ -2160,6 +2182,10 @@ sendpacket_open_xsk(const char *device, char *errbuf, void *arg)
          * pre-empt that here with advice that may not apply */
         return NULL;
     }
+
+#if defined linux && defined SIOCGIFFLAGS && defined IFF_RUNNING
+    sendpacket_wait_for_link(device);
+#endif
 
     sp = (sendpacket_t *)safe_malloc(sizeof(sendpacket_t));
     strlcpy(sp->device, device, sizeof(sp->device));
