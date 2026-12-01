@@ -177,6 +177,7 @@ struct xsk_socket_info {
     u_int32_t outstanding_tx;
     long link_down_usec;
     bool link_was_down;
+    u_int32_t unkicked;
 };
 #endif /* HAVE_LIBXDP */
 
@@ -319,6 +320,8 @@ gen_eth_frame(struct xsk_umem_info *umem, u_int64_t addr, u_char *pkt_data, COUN
     memcpy(xsk_umem__get_data(umem->buffer, addr), pkt_data, pkt_size);
 }
 
+#define XSK_KICK_INTERVAL 32
+
 /**
  * Nudge the kernel into draining the TX ring.  Returns 0 when the send is
  * simply not ready yet (the caller should keep waiting), or -1 on a real
@@ -355,7 +358,7 @@ kick_tx(sendpacket_t *sp)
  * completions collected, or -1 if the socket has failed.
  */
 static inline int
-complete_tx_only(sendpacket_t *sp)
+complete_tx_only(sendpacket_t *sp, bool force_kick)
 {
     u_int32_t completion_idx = 0;
     unsigned int rcvd = 0;
@@ -364,8 +367,10 @@ complete_tx_only(sendpacket_t *sp)
         return 0;
     }
 
-    if (xsk_ring_prod__needs_wakeup(&(sp->xsk_info->tx))) {
+    if (xsk_ring_prod__needs_wakeup(&(sp->xsk_info->tx)) &&
+        (force_kick || sp->xsk_info->unkicked >= XSK_KICK_INTERVAL)) {
         sp->xsk_info->app_stats.tx_wakeup_sendtos++;
+        sp->xsk_info->unkicked = 0;
         if (kick_tx(sp) < 0) {
             return -1;
         }
@@ -405,7 +410,7 @@ static inline int
 xsk_wait_for_tx_progress(sendpacket_t *sp, struct timeval *since)
 {
     struct timeval now;
-    int rcvd = complete_tx_only(sp);
+    int rcvd = complete_tx_only(sp, true);
 
     if (rcvd < 0) {
         return -1;
