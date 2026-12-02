@@ -59,6 +59,7 @@ jobs:
 
     - run: |
        echo "Build Application"
+       sudo apt-get update
        sudo apt-get -y install libpcap-dev autogen asciidoctor
        ./autogen.sh
        ./configure --disable-local-libopts
