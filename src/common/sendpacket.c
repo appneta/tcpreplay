@@ -608,10 +608,11 @@ TRY_SEND_AGAIN:
         xsk_ring_prod__submit(&(sp->xsk_info->tx), sp->pckt_count); // submit all packets at once
         sp->xsk_info->ring_stats.tx_npkts += sp->pckt_count;
         sp->xsk_info->outstanding_tx += sp->pckt_count;
+        sp->xsk_info->unkicked += sp->pckt_count;
         sp->sent += sp->pckt_count;
 
-        /* Reap whatever the kernel has finished, without blocking. */
-        if (complete_tx_only(sp) < 0) {
+        /* Wake the driver and reap completions once per XSK_KICK_INTERVAL packets. */
+        if (sp->xsk_info->unkicked >= XSK_KICK_INTERVAL && complete_tx_only(sp) < 0) {
             sp->sent -= sp->pckt_count;
             sp->failed += sp->pckt_count;
             return -1;
@@ -623,12 +624,14 @@ TRY_SEND_AGAIN:
          * transmits one batch while we prepare the next, instead of the send
          * path stalling on a full completion round-trip every time (#1084).
          */
-        gettimeofday(&last_progress, NULL);
-        while (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
-            if (xsk_wait_for_tx_progress(sp, &last_progress) < 0) {
-                sp->sent -= sp->pckt_count;
-                sp->failed += sp->pckt_count;
-                return -1;
+        if (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
+            gettimeofday(&last_progress, NULL);
+            while (sp->xsk_info->outstanding_tx + sp->batch_size > sp->umem_frame_count) {
+                if (xsk_wait_for_tx_progress(sp, &last_progress) < 0) {
+                    sp->sent -= sp->pckt_count;
+                    sp->failed += sp->pckt_count;
+                    return -1;
+                }
             }
         }
     }
@@ -1042,8 +1045,8 @@ sendpacket_close(sendpacket_t *sp)
 /**
  * Push out any packets the injection backend is still holding back.
  *
- * io_uring is the only backend that batches - everything else hands each
- * packet straight to the kernel - so this is a no-op elsewhere.  The replay
+ * io_uring and AF_XDP are the only backends that batch - everything else hands
+ * each packet straight to the kernel - so this is a no-op elsewhere.  The replay
  * loop calls it before it naps: a paced replay must not leave a partly filled
  * batch sitting in the submission queue for the length of the sleep, or the
  * packets in it go out late (or, at the end of a run, not until close).
@@ -1058,6 +1061,12 @@ sendpacket_flush(sendpacket_t *sp)
 #ifdef HAVE_LIBURING
     if (sp->handle_type == SP_TYPE_IO_URING) {
         (void)sendpacket_uring_submit(sp);
+    }
+#endif
+
+#ifdef HAVE_LIBXDP
+    if (sp->handle_type == SP_TYPE_LIBXDP && sp->xsk_info->unkicked > 0) {
+        (void)complete_tx_only(sp);
     }
 #endif
 }
