@@ -705,6 +705,21 @@ sendpacket_is_running(const char *device)
 #endif /* linux && SIOCGIFFLAGS && IFF_RUNNING */
 
 /**
+ * Returns true when the interface of "sp" reports no carrier.  Always false
+ * where the carrier state cannot be queried.
+ */
+bool
+sendpacket_link_down(sendpacket_t *sp)
+{
+#if defined linux && defined SIOCGIFFLAGS && defined IFF_RUNNING
+    return sendpacket_is_running(sp->device) == 0;
+#else
+    (void)sp;
+    return false;
+#endif
+}
+
+/**
  * Open the given network device name and returns a sendpacket_t struct
  * pass the error buffer (in case there's a problem) and the direction
  * that this interface represents
